@@ -1,8 +1,8 @@
 import { test, expect } from "vitest";
-import { agentSchema, resultSchema, steerSchema, buildAgentArgs, buildPiArgs, validateKindOverrides, validatePiDefinitionArgs, validateResumeStatus } from "../src/manager.ts";
+import { agentSchema, resultSchema, steerSchema, buildAgentArgs, buildPiArgs, isSafeCustomDefinitionPath, validateKindOverrides, validatePiDefinitionArgs, validateResumeStatus } from "../src/manager.ts";
 import type { AgentDefinition } from "../src/types.ts";
 import { BUILTIN_AGENT_CATALOG, defaultAgentDefinitions } from "../src/builtins.ts";
-import { AGENT_TOOL_DESCRIPTION, AGENT_TOOL_PROMPT_GUIDELINES, AGENT_TOOL_PROMPT_SNIPPET } from "../src/agent-tool-metadata.ts";
+import { AGENT_TOOL_DESCRIPTION, AGENT_TOOL_PROMPT_GUIDELINES, AGENT_TOOL_PROMPT_SNIPPET, buildAgentToolDescription } from "../src/agent-tool-metadata.ts";
 
 test("public tool schemas use the required names and fields", () => {
   expect(agentSchema.properties.prompt).toBeDefined();
@@ -14,9 +14,16 @@ test("public tool schemas use the required names and fields", () => {
   expect(steerSchema.properties.message).toBeDefined();
 });
 
-test("kind overrides ignore definition args while default kinds retain them", () => {
+test("built-ins and paths outside managed directories are never deletable", () => {
+  const base = { name: "x", displayName: "X", description: "x", tools: ["read"], enabled: true, prompt: "x", legacyFields: [] } as any;
+  expect(isSafeCustomDefinitionPath({ ...base, source: "default", filePath: "/agents/x.md" }, "/global", "/project")).toBe(false);
+  expect(isSafeCustomDefinitionPath({ ...base, source: "global", filePath: "/other/x.md" }, "/global", "/project")).toBe(false);
+  expect(isSafeCustomDefinitionPath({ ...base, source: "global", filePath: "/global/x.md" }, "/global", "/project")).toBe(true);
+});
+
+test("kind overrides ignore definition args while configured Claude runs receive model and effort", () => {
   const definition = { name: "x", description: "x", displayName: "x", tools: ["read"], enabled: true, prompt: "x", source: "global", legacyFields: [], kind: "claude", args: ["--flag"] } as AgentDefinition;
-  expect(buildAgentArgs(definition, "claude", "provider/model", "medium", "system", false)).toEqual(["--flag"]);
+  expect(buildAgentArgs(definition, "claude", "claude/sonnet", "medium", "system", false)).toEqual(["--model", "sonnet", "--effort", "medium", "--flag"]);
   expect(buildAgentArgs(definition, "pi", "provider/model", "medium", "system", true)).not.toContain("--flag");
 });
 
@@ -24,6 +31,7 @@ test("Pi agents stay interactive for Herdr prompt and wait", () => {
   const definition = { name: "x", description: "x", displayName: "x", tools: ["read"], enabled: true, prompt: "x", source: "default", legacyFields: [], kind: "pi" } as AgentDefinition;
   const args = buildPiArgs(definition, "provider/model", "medium", "system");
   expect(args).not.toContain("--print");
+  expect(args).not.toContain("--no-themes");
   expect(args).toContain("--no-session");
   expect(args).toContain("--system-prompt");
 });
@@ -35,6 +43,9 @@ test("Pi definition args cannot override managed safety flags", () => {
   expect(() => validatePiDefinitionArgs(["--session", "session.json"])).toThrow(/--session/);
   expect(() => validatePiDefinitionArgs(["--append-system-prompt", "override"])).toThrow(/--append-system-prompt/);
   expect(() => buildPiArgs({ ...definition, args: ["--no-approve=false"] }, "provider/model", "medium", "system")).toThrow(/--no-approve/);
+  for (const unsafe of ["-nt", "-nbt", "--exclude-tools", "-xt", "--mode", "--provider", "--api-key", "--session-dir", "@prompt.md", "startup prompt"]) {
+    expect(() => buildPiArgs({ ...definition, args: [unsafe] }, "provider/model", "medium", "system")).toThrow(/Unsupported Pi definition argument/);
+  }
   expect(buildPiArgs({ ...definition, args: ["--verbose"] }, "provider/model", "medium", "system")).toContain("--verbose");
 });
 
@@ -59,9 +70,9 @@ test("default catalog exposes five distinct, prompted roles with least-privilege
   }
 });
 
-test("non-Pi kinds reject model and thinking overrides", () => {
-  expect(() => validateKindOverrides("claude", { model: "provider/model" })).toThrow(/only valid for Pi/);
-  expect(() => validateKindOverrides("codex", { thinking: "high" })).toThrow(/only valid for Pi/);
+test("only Pi and Claude accept model and thinking overrides", () => {
+  expect(() => validateKindOverrides("claude", { model: "sonnet", thinking: "high" })).not.toThrow();
+  expect(() => validateKindOverrides("codex", { thinking: "high" })).toThrow(/Pi and Claude/);
   expect(() => validateKindOverrides("pi", { model: "provider/model", thinking: "high" })).not.toThrow();
 });
 
@@ -85,4 +96,17 @@ test("Agent tool metadata describes every built-in and its dispatch role", () =>
   expect(guidelines).toMatch(/general-purpose.*otherwise/i);
   expect(guidelines).toMatch(/run_in_background/);
   expect(guidelines).toMatch(/trivial/);
+  expect(guidelines).toMatch(/not.*immediately.*every.*background/i);
+});
+
+test("tool metadata includes custom routing guidance and excludes disabled definitions", () => {
+  const description = buildAgentToolDescription([
+    { name: "docs", displayName: "Docs", description: "Documentation specialist", tools: ["read"], kind: "pi", enabled: true, prompt: "x", source: "global", legacyFields: [], dispatchGuidance: "Use for API docs.", useCases: ["Reference guides"] },
+    { name: "hidden", displayName: "Hidden", description: "Disabled", tools: ["read"], kind: "pi", enabled: false, prompt: "x", source: "global", legacyFields: [] },
+  ]);
+  expect(description).toContain("docs");
+  expect(description).toContain("Documentation specialist");
+  expect(description).toContain("Use for API docs");
+  expect(description).toContain("Reference guides");
+  expect(description).not.toContain("hidden");
 });

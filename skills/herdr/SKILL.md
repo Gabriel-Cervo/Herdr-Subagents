@@ -103,7 +103,7 @@ Creation responses expose the IDs to use next. `workspace create` returns `.resu
 
 ## Start and coordinate an agent
 
-Default to a sibling pane in the current tab and the current working directory. Do not create a workspace, tab, worktree, or different cwd unless the user explicitly requests that topology or location.
+Default to a sibling pane in the current tab and the current working directory. Narrow exception: automatic Pi-Herdr-Subagents write-agent isolation uses a dedicated Git worktree and branch even without an explicit topology request; interactive runs use Herdr-managed worktrees, while configured headless Pi/Claude runs create no pane. Read-only interactive Pi runs retain the sibling-pane default and pack active agent panes for space: the first two open right, the third is created down from the second and swapped above it, then fresh right columns alternate with one stacked pane (maximum two agent panes per later column). Only the orchestrator merges or rebases a retained branch.
 
 Honor a direction requested by the user. Otherwise inspect the caller pane:
 
@@ -118,6 +118,15 @@ herdr pane split --current --direction right --cwd "$PWD" --no-focus
 ```
 
 Replace `right` with `down` when appropriate. Read the new pane ID from `.result.pane.pane_id`.
+
+For automatic write-agent isolation, Herdr 0.7.5 creates the checkout and root pane in one operation; use the returned identities, never infer focus or IDs:
+
+```bash
+herdr worktree create --cwd <cwd> --branch <unique-branch> --base <sha> --label <label> --no-focus --json
+herdr worktree open --path <retained-checkout> --label <label> --no-focus --json
+```
+
+Parse `.result.root_pane.pane_id`, `.result.workspace.workspace_id`, `.result.workspace.worktree.checkout_path`, and `.result.worktree.branch/path/open_workspace_id`. Keep the checkout and branch after the agent finishes. The agent must modify only that checkout, run tests, commit, and report its branch/path/commit/changed files/verification; it must not merge, rebase, or remove it. The orchestrator reviews and merges, then may remove only a clean checkout without `--force`; dirty checkouts are retained.
 
 An available shell pane must be at its interactive prompt, with the shell itself in the foreground and no foreground command, editor, or agent running. Start a supported agent in that pane with a useful unique name:
 

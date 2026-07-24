@@ -1,12 +1,14 @@
-import { access, mkdir, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { Container, matchesKey, Key, type SelectItem, SelectList, type SettingItem, SettingsList, Text, truncateToWidth } from "@earendil-works/pi-tui";
-import { DynamicBorder, type ExtensionAPI, type ExtensionContext, getAgentDir, getSettingsListTheme, withFileMutationQueue } from "@earendil-works/pi-coding-agent";
+import { access } from "node:fs/promises";
+import { join } from "node:path";
+import { Container, matchesKey, Key, type SelectItem, SelectList, Text, truncateToWidth } from "@earendil-works/pi-tui";
+import { BorderedLoader, DynamicBorder, type ExtensionAPI, type ExtensionContext, type ToolDefinition, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { SubagentManager, agentSchema, resultSchema, steerSchema } from "./manager.ts";
-import { AGENT_TOOL_DESCRIPTION, AGENT_TOOL_PROMPT_GUIDELINES, AGENT_TOOL_PROMPT_SNIPPET } from "./agent-tool-metadata.ts";
-import { agentResultViewModel, statusColorRole, statusIcon, SubagentNotificationComponent, ThemedLines, type ThemedLine } from "./rendering.ts";
-import { BUILTIN_TOOLS, type AgentRequest, type RunResult } from "./types.ts";
-import { HERDR_KINDS } from "./herdr.ts";
+import { AGENT_TOOL_PROMPT_GUIDELINES, AGENT_TOOL_PROMPT_SNIPPET, buildAgentToolDescription } from "./agent-tool-metadata.ts";
+import { agentResultViewModel, runFooterStatus, statusColorRole, statusIcon, SubagentNotificationComponent, ThemedLines, type ThemedLine } from "./rendering.ts";
+import { THINKING_LEVELS, type AgentExecutionMode, type AgentRequest, type RunResult, type ThinkingLevel } from "./types.ts";
+import { generateAgentDefinition } from "./agent-definition.ts";
+import { writeDefinitionFile } from "./definition-files.ts";
+import type { HerdrKind } from "./herdr.ts";
 
 export { AGENT_TOOL_DESCRIPTION, AGENT_TOOL_PROMPT_GUIDELINES, AGENT_TOOL_PROMPT_SNIPPET } from "./agent-tool-metadata.ts";
 
@@ -101,137 +103,190 @@ async function selectDetailed(ctx: ExtensionContext, title: string, choices: Det
   });
 }
 
-const AGENT_TOOLS = BUILTIN_TOOLS;
-
-async function selectAgentTools(ctx: ExtensionContext): Promise<string[] | undefined> {
-  const selected = new Set<string>(AGENT_TOOLS);
-  await ctx.ui.custom<void>((tui, theme, _keybindings, done) => {
-    const container = new Container();
-    container.addChild(new DynamicBorder((text: string) => theme.fg("accent", text)));
-    container.addChild(new ThemedLines(theme, [[{ text: "Select agent tools", role: "accent", bold: true }]]));
-    container.addChild(new ThemedLines(theme, [[{ text: "Change values with ←/→ or Enter. Press Esc when finished.", role: "dim" }]]));
-    const items: SettingItem[] = AGENT_TOOLS.map((tool) => ({ id: tool, label: tool, currentValue: "enabled", values: ["enabled", "disabled"] }));
-    const list = new SettingsList(items, items.length + 1, getSettingsListTheme(), (id, value) => {
-      if (value === "enabled") selected.add(id); else selected.delete(id);
-    }, () => done(undefined));
-    container.addChild(list);
-    container.addChild(new DynamicBorder((text: string) => theme.fg("accent", text)));
-    return {
-      render: (width: number) => container.render(width),
-      invalidate: () => container.invalidate(),
-      handleInput: (data: string) => { list.handleInput?.(data); tui.requestRender(); },
-    };
-  });
-  if (selected.size === 0) {
-    const keep = await ctx.ui.confirm("Create tool-less agent?", "No tools are selected. The agent will only be able to respond with text.");
-    if (!keep) return undefined;
-  }
-  return [...selected];
+async function verifyAgent(ctx: ExtensionContext, manager: SubagentManager, name: string, prompt: string): Promise<void> {
+  ctx.ui.notify(`Running test prompt for “${name}”…`, "info");
+  const started = await manager.launch({ prompt, description: `Verify ${name}`, subagent_type: name, run_in_background: false });
+  const verified = started.status === "queued" || started.status === "running" ? await manager.result(started.id, true) : started;
+  ctx.ui.notify(verified.status === "completed" ? `Agent “${name}” passed its test prompt.` : `Agent “${name}” test ended ${verified.status}: ${verified.error ?? "no result"}`, verified.status === "completed" ? "info" : "warning");
 }
 
-function yamlString(value: string): string { return JSON.stringify(value); }
-
-async function createAgent(ctx: ExtensionContext, manager: SubagentManager): Promise<void> {
+async function createAgent(ctx: ExtensionContext, manager: SubagentManager, refreshAgentTool: () => void, startRoutingTest: (name: string, prompt: string, ctx: ExtensionContext) => boolean): Promise<boolean> {
   const name = (await ctx.ui.input("Agent name", "e.g. reviewer"))?.trim();
-  if (!name) return;
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) {
-    throw new Error("Agent names must be 1–64 characters and use only letters, numbers, dots, underscores, or hyphens.");
+  if (!name) return false;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) throw new Error("Agent names must be 1–64 characters and use only letters, numbers, dots, underscores, or hyphens.");
+  const purpose = (await ctx.ui.input("Agent purpose", "What substantial work should this agent handle?"))?.trim();
+  if (!purpose) return false;
+  if (!ctx.model) throw new Error("A current Pi model is required to create an agent.");
+
+  let generationError: unknown;
+  const generated = ctx.hasUI
+    ? await ctx.ui.custom<Awaited<ReturnType<typeof generateAgentDefinition>> | null>((tui, theme, _keybindings, done) => {
+      const loader = new BorderedLoader(tui, theme, `Generating ${name} with ${ctx.model!.id}...`);
+      loader.onAbort = () => done(null);
+      generateAgentDefinition(name, purpose, ctx.model!, {
+        getApiKeyAndHeaders: (model) => ctx.modelRegistry.getApiKeyAndHeaders(model),
+        signal: loader.signal,
+      }).then(done).catch((error) => { generationError = error; done(null); });
+      return loader;
+    })
+    : await generateAgentDefinition(name, purpose, ctx.model, {
+      getApiKeyAndHeaders: (model) => ctx.modelRegistry.getApiKeyAndHeaders(model),
+      signal: ctx.signal,
+    });
+  if (!generated) {
+    if (generationError) throw generationError;
+    ctx.ui.notify("Agent creation cancelled.", "info");
+    return false;
   }
-
-  const description = (await ctx.ui.input("Short description", "What this agent does"))?.trim();
-  if (!description) return;
-  const functionality = (await ctx.ui.editor("Agent functionality and instructions", `You are ${name}.\n\nDescribe the work you should perform, constraints to follow, and the output you should return.`))?.trim();
-  if (!functionality) return;
-
-  const kind = await ctx.ui.select("Herdr agent kind", [...HERDR_KINDS]);
-  if (!kind) return;
-  let tools: string[] | undefined;
+  const harnessChoice = await ctx.ui.select("Agent harness", ["Pi", "Claude", "Cancel"]);
+  if (!harnessChoice || harnessChoice === "Cancel") return false;
+  const kind: HerdrKind = harnessChoice === "Claude" ? "claude" : "pi";
+  const executionChoice = await ctx.ui.select("Execution", ["Herdr pane", "Headless background", "Headless foreground", "Cancel"]);
+  if (!executionChoice || executionChoice === "Cancel") return false;
+  const execution: AgentExecutionMode = executionChoice === "Herdr pane" ? "pane" : executionChoice === "Headless background" ? "background" : "foreground";
   let model: string | undefined;
-  let args: string[] | undefined;
   if (kind === "pi") {
-    tools = await selectAgentTools(ctx);
-    if (!tools) return;
-    const availableModels = ctx.modelRegistry.getAvailable();
-    model = await ctx.ui.select("Agent model", ["Inherit parent model", ...availableModels.map((item) => `${item.provider}/${item.id}`)]);
-    if (!model) return;
+    const models = ctx.modelRegistry.getAvailable();
+    const selected = await ctx.ui.select("Agent model", ["Inherit/default", ...models.map((item) => `${item.provider}/${item.id}`), "Cancel"]);
+    if (!selected || selected === "Cancel") return false;
+    model = selected === "Inherit/default" ? undefined : selected;
   } else {
-    const rawArgs = await ctx.ui.input("Native agent args (JSON array)", 'Optional, for example ["--model", "gpt-5"]');
-    if (rawArgs === undefined) return;
-    if (rawArgs.trim()) {
-      try {
-        const parsed: unknown = JSON.parse(rawArgs);
-        if (!Array.isArray(parsed) || !parsed.every((arg) => typeof arg === "string")) throw new Error("arguments must be a JSON array of strings");
-        args = [...parsed];
-      } catch (error) { throw new Error(`Invalid native agent args: ${asError(error)}`); }
-    } else args = [];
+    model = (await ctx.ui.input("Claude model", "Optional alias or full model ID; blank uses Claude default"))?.trim() || undefined;
   }
-
-  const source = await ctx.ui.select("Agent source", ["Project (.pi/agents)", "Global (~/.pi/agent/agents)"]);
-  if (!source) return;
-  const isProject = source.startsWith("Project");
-  if (isProject && !ctx.isProjectTrusted()) throw new Error("Creating a project agent requires a trusted project.");
-
-  const existing = manager.definitionsForUI().find((agent) => agent.name.toLocaleLowerCase() === name.toLocaleLowerCase());
+  const thinking = await ctx.ui.select("Thinking level", [generated.thinking, ...THINKING_LEVELS.filter((level) => level !== generated.thinking)]) as ThinkingLevel | undefined;
+  if (!thinking) return false;
+  // Trusted projects use project scope automatically; untrusted projects never
+  // write project files. Approval remains an explicit safety gate for execution.
+  const isProject = ctx.isProjectTrusted();
+  if (isProject && !(await manager.approveProject())) return false;
   const selectedSource = isProject ? "project" : "global";
+  const existing = manager.definitionsForUI().find((agent) => agent.name.toLocaleLowerCase() === name.toLocaleLowerCase());
   const defaultPath = join(isProject ? manager.projectAgentsDir() : join(getAgentDir(), "agents"), `${name}.md`);
   const filePath = existing?.source === selectedSource && existing.filePath ? existing.filePath : defaultPath;
   let fileExists = false;
   try { await access(filePath); fileExists = true; } catch { /* new file */ }
   if (existing || fileExists) {
-    const action = existing?.source === selectedSource ? "replace" : "override";
-    const confirmed = await ctx.ui.confirm(`${action === "replace" ? "Replace" : "Override"} agent?`, `An agent named “${existing?.name ?? name}” already exists from ${existing?.source ?? selectedSource}. Create this ${selectedSource} definition?`);
-    if (!confirmed) return;
+    const action = existing?.source === selectedSource ? "Replace" : "Override";
+    if (!(await ctx.ui.confirm(`${action} agent?`, `An agent named “${existing?.name ?? name}” already exists. Write the generated ${selectedSource} definition?`))) return false;
   }
+  const preview = `Harness: ${kind}\nExecution: ${execution}\nModel: ${model ?? "default"}\nThinking: ${thinking}\nTools: ${generated.tools.join(", ") || "none"}\n\nTest prompt:\n${generated.testPrompt}`;
+  if (!(await ctx.ui.confirm("Create and test agent?", preview))) return false;
 
-  const frontmatter = [
-    "---",
-    `name: ${yamlString(name)}`,
-    `description: ${yamlString(description)}`,
-    ...(kind === "pi" ? [`tools: ${yamlString(tools?.join(", ") ?? "")}`] : []),
-    `kind: ${yamlString(kind)}`,
-    ...(kind !== "pi" && args?.length ? [`args: ${JSON.stringify(args)}`] : []),
-    ...(kind === "pi" && model !== "Inherit parent model" ? [`model: ${yamlString(model ?? "")}`] : []),
-    "enabled: true",
-    "---",
-    "",
-    functionality,
-    "",
-  ].join("\n");
-
-  await withFileMutationQueue(filePath, async () => {
-    await mkdir(dirname(filePath), { recursive: true });
-    await writeFile(filePath, frontmatter, { encoding: "utf8", mode: 0o600 });
+  await writeDefinitionFile(filePath, {
+    frontmatter: {
+      name: generated.name,
+      display_name: generated.displayName,
+      description: generated.description,
+      category: generated.category,
+      tools: generated.tools.join(", "),
+      thinking,
+      kind,
+      execution,
+      model,
+      use_cases: generated.useCases,
+      dispatch_guidance: generated.dispatchGuidance,
+      test_prompt: generated.testPrompt,
+      enabled: true,
+    },
+    body: generated.prompt,
   });
   await manager.reload();
+  // registerTool is the supported runtime refresh path. Do not rely on the
+  // runtime retaining a mutable reference to the original definition object.
+  refreshAgentTool();
   ctx.ui.notify(`Created ${selectedSource} agent “${name}” at ${filePath}.`, "info");
+
+  await verifyAgent(ctx, manager, name, generated.testPrompt);
+  return manager.settingsForUI().joinMode === "smart" ? startRoutingTest(name, generated.testPrompt, ctx) : false;
 }
 
 export default async function (pi: ExtensionAPI): Promise<void> {
   let manager: SubagentManager | undefined;
+  let unsubscribeFooter: (() => void) | undefined;
+  let pendingRoutingTest: { name: string; prompt: string; runStarted: boolean; timer: ReturnType<typeof setTimeout> } | undefined;
   pi.registerMessageRenderer("subagents", (message, { expanded }, theme) => {
     const details = message.details as { type?: string; kind?: string; runs?: unknown[] } | undefined;
     if (details?.type !== "subagent-notification" || !Array.isArray(details.runs)) return undefined;
     return new SubagentNotificationComponent(details as any, expanded, theme);
   });
-  pi.on("session_start", async (_event, ctx) => { if (manager) await manager.cleanup(); manager = new SubagentManager(pi, ctx); await manager.start(); });
-  pi.on("session_shutdown", async () => { if (manager) await manager.cleanup(); manager = undefined; });
+  const refreshAgentTool = (): void => {
+    const registration: ToolDefinition<typeof agentSchema> = {
+      name: "Agent", label: "Agent", description: buildAgentToolDescription(manager?.definitionsForUI() ?? []), promptSnippet: AGENT_TOOL_PROMPT_SNIPPET, promptGuidelines: AGENT_TOOL_PROMPT_GUIDELINES, parameters: agentSchema,
+      async execute(_id, params, _signal, onUpdate) {
+        const active = requireManager(manager);
+        try {
+          const result = await active.launch(params as unknown as AgentRequest, (partial, snapshot) => onUpdate?.({
+            content: [{ type: "text", text: partial }],
+            details: { ...snapshot, output: partial, partialOutput: partial, status: "running" },
+          }), _signal);
+          if (result.status === "failed" || result.status === "aborted") throw new Error(failedRunMessage(result));
+          return { content: [{ type: "text", text: result.status === "queued" || result.status === "running" ? `Queued ${result.agent} as ${result.id}. Continue useful parent work; smart join may deliver it automatically. Use get_subagent_result only when this result is needed.` : outputText(result) }], details: result };
+        } catch (error) { throw new Error(asError(error), { cause: error }); }
+      },
+      renderCall(args, theme) { return new Text(`${theme.fg("toolTitle", "Agent")} ${theme.fg("accent", args.subagent_type)} ${theme.fg("dim", args.description)}`, 0, 0); },
+      renderResult(result, options, theme, context) { return renderRunResult(result, options, theme, context); },
+    };
+    // Register a fresh definition so the active parent prompt receives the
+    // current discovered-agent metadata; mutating a prior object is not enough.
+    pi.registerTool(registration);
+  };
 
-  pi.registerTool({
-    name: "Agent", label: "Agent", description: AGENT_TOOL_DESCRIPTION, promptSnippet: AGENT_TOOL_PROMPT_SNIPPET, promptGuidelines: AGENT_TOOL_PROMPT_GUIDELINES, parameters: agentSchema,
-    async execute(_id, params, _signal, onUpdate) {
-      const active = requireManager(manager);
-      try {
-        const result = await active.launch(params as unknown as AgentRequest, (partial, snapshot) => onUpdate?.({
-          content: [{ type: "text", text: partial }],
-          details: { ...snapshot, output: partial, partialOutput: partial, status: "running" },
-        }), _signal);
-        if (result.status === "failed" || result.status === "aborted") throw new Error(failedRunMessage(result));
-        return { content: [{ type: "text", text: result.status === "queued" || result.status === "running" ? `Queued ${result.agent} as ${result.id}. Use get_subagent_result to wait.` : outputText(result) }], details: result };
-      } catch (error) { throw new Error(asError(error), { cause: error }); }
-    },
-    renderCall(args, theme) { return new Text(`${theme.fg("toolTitle", "Agent")} ${theme.fg("accent", args.subagent_type)} ${theme.fg("dim", args.description)}`, 0, 0); },
-    renderResult(result, options, theme, context) { return renderRunResult(result, options, theme, context); },
+  const clearRoutingTest = (): void => {
+    if (pendingRoutingTest) clearTimeout(pendingRoutingTest.timer);
+    pendingRoutingTest = undefined;
+  };
+  const startRoutingTest = (name: string, prompt: string, ctx: ExtensionContext): boolean => {
+    if (pendingRoutingTest) {
+      ctx.ui.notify(`Skipped autocall validation for “${name}”: another validation is already pending.`, "warning");
+      return false;
+    }
+    const timer = setTimeout(() => {
+      if (pendingRoutingTest?.name.toLocaleLowerCase() !== name.toLocaleLowerCase()) return;
+      clearRoutingTest();
+      ctx.ui.notify(`Autocall validation for “${name}” timed out before the parent settled.`, "warning");
+    }, 120_000);
+    pendingRoutingTest = { name, prompt, runStarted: false, timer };
+    ctx.ui.notify(`Testing whether the parent routes the generated task to “${name}”…`, "info");
+    if (ctx.isIdle()) pi.sendUserMessage(prompt);
+    else pi.sendUserMessage(prompt, { deliverAs: "followUp" });
+    return true;
+  };
+
+  pi.on("message_start", (event) => {
+    const pending = pendingRoutingTest;
+    if (!pending || event.message.role !== "user") return;
+    const content = event.message.content;
+    const text = typeof content === "string" ? content : content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
+    if (text === pending.prompt) pending.runStarted = true;
   });
+  pi.on("tool_call", (event, ctx) => {
+    const pending = pendingRoutingTest;
+    if (!pending || !pending.runStarted || event.toolName !== "Agent") return;
+    const subagentType = typeof event.input.subagent_type === "string" ? event.input.subagent_type : "";
+    if (subagentType.toLocaleLowerCase() !== pending.name.toLocaleLowerCase()) return;
+    clearRoutingTest();
+    ctx.ui.notify(`Autocall validation succeeded: the parent called Agent with “${pending.name}”.`, "info");
+  });
+  pi.on("agent_settled", (_event, ctx) => {
+    const pending = pendingRoutingTest;
+    if (!pending?.runStarted) return;
+    clearRoutingTest();
+    ctx.ui.notify(`Autocall validation: the parent settled without calling Agent with “${pending.name}”.`, "warning");
+  });
+  pi.on("session_start", async (_event, ctx) => {
+    clearRoutingTest(); unsubscribeFooter?.();
+    if (manager) await manager.cleanup();
+    manager = new SubagentManager(pi, ctx); await manager.start(); refreshAgentTool();
+    const refreshFooter = () => {
+      const text = manager ? runFooterStatus(manager.list()) : undefined;
+      ctx.ui.setStatus("pi-herdr-subagents", text ? ctx.ui.theme.fg("accent", text) : undefined);
+    };
+    unsubscribeFooter = manager.onRunsChanged(refreshFooter);
+    refreshFooter();
+  });
+  pi.on("session_shutdown", async (_event, ctx) => { clearRoutingTest(); unsubscribeFooter?.(); unsubscribeFooter = undefined; ctx.ui.setStatus("pi-herdr-subagents", undefined); ctx.ui.setStatus("herdr-subagents", undefined); if (manager) await manager.cleanup(); manager = undefined; });
+
+  refreshAgentTool();
   pi.registerTool({
     name: "get_subagent_result", label: "Get subagent result", description: "Wait for a session-local subagent run without polling and return its partial or final output.", parameters: resultSchema,
     async execute(_id, params) {
@@ -264,7 +319,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
         heading: "Agents",
         items: [
           { value: "agents", label: "Browse definitions", description: "Inspect, configure models, and view agent definitions" },
-          { value: "create", label: "Create new agent", description: "Define a new agent with instructions, tools, and model" },
+          { value: "create", label: "Create new agent", description: "Generate, configure, and test a Pi or Claude agent" },
         ],
       },
       {
@@ -371,16 +426,34 @@ export default async function (pi: ExtensionAPI): Promise<void> {
     });
   }
 
-  pi.registerCommand("agents", { description: "Inspect and configure Herdr subagents", handler: async (_args, ctx) => {
+  pi.registerShortcut(Key.ctrlShift("a"), {
+    description: "Quick-manage active subagents",
+    handler: async (ctx) => {
+      const active = manager; if (!active) return;
+      const live = active.list().filter((run) => run.status === "queued" || run.status === "running" || run.status === "blocked");
+      const id = await ctx.ui.select("Active subagents", [...live.map((run) => `${run.id} · ${run.agent} · ${run.status} · ${run.execution ?? "pane"}`), "Back"]);
+      if (!id || id === "Back") return;
+      const runId = id.split(" · ")[0];
+      const run = live.find((candidate) => candidate.id === runId); if (!run) return;
+      const actions = run.execution === "pane" ? ["Focus", "Read", "Steer", "Stop", "Back"] : ["Stop", "Back"];
+      const action = await ctx.ui.select(`${run.agent}: ${run.status}`, actions);
+      if (action === "Focus") await active.focus(run.id);
+      if (action === "Read") ctx.ui.notify((await active.readLive(run.id)).slice(0, 4000), "info");
+      if (action === "Steer") { const text = await ctx.ui.input("Steer instruction"); if (text) await active.steer(run.id, text); }
+      if (action === "Stop") await active.stop(run.id);
+    },
+  });
+
+  pi.registerCommand("agents", { description: "Inspect and configure Pi-Herdr-Subagents", handler: async (_args, ctx) => {
     const active = manager; if (!active) return;
     try {
       if (!active.herdrAvailable()) ctx.ui.notify(`Herdr unavailable: ${active.herdrUnavailableMessage()}`, "warning");
       while (true) {
         const choice = await mainMenu(ctx);
         if (!choice || choice === "close") return;
-        if (choice === "reload") { await active.reload(); ctx.ui.notify("Agent definitions reloaded.", "info"); continue; }
-        if (choice === "create") { await createAgent(ctx, active); continue; }
-        if (choice === "trust") { const action = await ctx.ui.select("Project agents", ["Approve / re-approve", "Revoke", "Back"]); if (action === "Approve / re-approve") { const approved = await active.approveProject(true); ctx.ui.notify(approved ? "Project agents approved for this session." : "Project agents not approved.", approved ? "info" : "warning"); } else if (action === "Revoke") { active.revokeProject(); ctx.ui.notify("Project agents revoked for this session. Choose Approve again if needed.", "info"); } continue; }
+        if (choice === "reload") { await active.reload(); refreshAgentTool(); ctx.ui.notify("Agent definitions reloaded without interrupting runs.", "info"); continue; }
+        if (choice === "create") { if (await createAgent(ctx, active, refreshAgentTool, startRoutingTest)) return; continue; }
+        if (choice === "trust") { const action = await ctx.ui.select("Project agents", ["Approve / re-approve", "Revoke", "Back"]); if (action === "Approve / re-approve") { const approved = await active.approveProject(true); refreshAgentTool(); ctx.ui.notify(approved ? "Project agents approved for this session." : "Project agents not approved.", approved ? "info" : "warning"); } else if (action === "Revoke") { active.revokeProject(); refreshAgentTool(); ctx.ui.notify("Project agents revoked for this session. Choose Approve again if needed.", "info"); } continue; }
         if (choice === "settings") {
           const settings = active.settingsForUI();
           const options = [`maxConcurrent: ${settings.maxConcurrent} background runs`, `maxHistory: ${settings.maxHistory} runs`, `joinMode: ${settings.joinMode}`, `groupTimeoutMs: ${settings.groupTimeoutMs} (${formatDuration(Number(settings.groupTimeoutMs))})`, `allowCallerModelOverride: ${settings.allowCallerModelOverride}`, `runTimeoutMs: ${settings.runTimeoutMs} (${formatDuration(Number(settings.runTimeoutMs))})`, "Back"];
@@ -402,12 +475,14 @@ export default async function (pi: ExtensionAPI): Promise<void> {
               [{ text: "Status: ", role: "muted" }, { text: `${statusIcon(run.status)} ${run.status}`, role: statusColorRole(run.status) }],
               [{ text: "ID: ", role: "muted" }, { text: run.id, role: "dim" }],
               [{ text: "Model: ", role: "muted" }, { text: `${run.model} (${run.modelSource})`, role: "dim" }],
+              [{ text: "Harness: ", role: "muted" }, { text: `${run.kind ?? "pi"}  •  ${run.execution ?? "pane"}`, role: "dim" }],
               [{ text: "Thinking: ", role: "muted" }, { text: `${run.thinking}  •  Prompts: ${run.prompts}`, role: "dim" }],
-            ],
+              ...(run.worktree ? [[{ text: "Worktree: ", role: "muted" }, { text: `${run.worktree.state}  •  ${run.worktree.path || "creating"}`, role: "dim" }]] : []),
+            ] as ThemedLine[],
           })));
           const run = runs.find((candidate) => candidate.id === selected); if (!run) continue;
           const live = run.status === "queued" || run.status === "running" || run.status === "blocked";
-          const actions = live ? ["Focus", "Read", "Steer", "Stop", "Back"] : ["View result", "Resume", "Remove", "Back"];
+          const actions = live ? (run.execution === "pane" ? ["Focus", "Read", "Steer", "Stop", "Back"] : ["Stop", "Back"]) : ["View result", "Resume", ...(run.worktree && run.worktree.state !== "removed" ? ["Cleanup checkout"] : []), "Remove", "Back"];
           const action = await ctx.ui.select(`${run.agent}: ${run.status}`, actions);
           if (action === "View result") ctx.ui.notify(outputText(run, true).slice(0, 4000), "info");
           if (action === "Focus") await active.focus(run.id);
@@ -415,6 +490,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
           if (action === "Steer") { const text = await ctx.ui.input("Steer instruction"); if (text) await active.steer(run.id, text); }
           if (action === "Stop") await active.stop(run.id);
           if (action === "Resume") { const prompt = await ctx.ui.input("Resume prompt", "Continue the task"); if (prompt) await active.resume(run.id, prompt); }
+          if (action === "Cleanup checkout") { await active.cleanupWorktree(run.id); ctx.ui.notify("Safely removed the clean checkout; the branch was retained.", "info"); }
           if (action === "Remove") active.remove(run.id);
           continue;
         }
@@ -427,7 +503,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
               [{ text: def.description, role: "text" }],
               ...(def.category ? [[{ text: "Category: ", role: "muted" }, { text: def.category, role: "dim" }]] : []),
               [{ text: "Source: ", role: "muted" }, { text: `${def.source}  •  `, role: "dim" }, { text: def.enabled ? "● enabled" : "○ disabled", role: def.enabled ? "success" : "muted" }],
-              [{ text: "Kind: ", role: "muted" }, { text: def.kind, role: "dim" }],
+              [{ text: "Harness: ", role: "muted" }, { text: `${def.kind}  •  ${def.execution ?? "pane"}`, role: "dim" }],
               ...(def.kind === "pi" ? [
                 [{ text: "Model: ", role: "muted" }, { text: def.effectiveModel ?? "inherit/default", role: "dim" }],
                 [{ text: "Model source: ", role: "muted" }, { text: def.effectiveModelSource ?? "unresolved", role: "dim" }],
@@ -436,10 +512,51 @@ export default async function (pi: ExtensionAPI): Promise<void> {
             ] as ThemedLine[]),
           })));
           const def = defs.find((candidate) => candidate.name === selected); if (!def) continue;
-          const actions = def.kind === "pi" ? ["Configure model", "View definition", "Back"] : ["View definition", "Back"];
+          const actions = [
+            ...(def.kind === "pi" ? ["Configure model"] : []),
+            "View definition",
+            ...(def.source === "default" ? [] : [...(def.kind === "pi" || def.kind === "claude" ? ["Edit settings"] : []), "Test agent", "Delete definition"]),
+            "Back",
+          ];
           const action = await ctx.ui.select(def.name, actions);
-          if (action === "View definition") ctx.ui.notify(`${def.description}\nSource: ${def.source}${def.filePath ? `\n${def.filePath}` : ""}\nKind: ${def.kind}\n${def.kind === "pi" ? `Effective model: ${def.effectiveModel ?? "inherit/default"} (${def.effectiveModelSource ?? "unresolved"})\nTools: ${def.tools.join(", ")}` : `Args: ${def.args?.join(" ") || "none"}`}`, "info");
+          if (action === "View definition") ctx.ui.notify(`${def.description}\nSource: ${def.source}${def.filePath ? `\n${def.filePath}` : ""}\nHarness: ${def.kind}\nExecution: ${def.execution ?? "pane"}\nModel: ${def.effectiveModel ?? def.model ?? "default"} (${def.effectiveModelSource ?? "unresolved"})\nThinking: ${def.thinking ?? "medium"}\nTools: ${def.tools.join(", ")}`, "info");
+          if (action === "Edit settings") {
+            const currentHarness = def.kind === "claude" ? "Claude" : "Pi";
+            const harness = await ctx.ui.select("Harness", [currentHarness, currentHarness === "Pi" ? "Claude" : "Pi", "Cancel"]); if (!harness || harness === "Cancel") continue;
+            const kind: HerdrKind = harness === "Claude" ? "claude" : "pi";
+            const executionLabels = { pane: "Herdr pane", background: "Headless background", foreground: "Headless foreground" } as const;
+            const currentExecution = executionLabels[def.execution ?? "pane"];
+            const executionChoice = await ctx.ui.select("Execution", [currentExecution, ...Object.values(executionLabels).filter((item) => item !== currentExecution), "Cancel"]); if (!executionChoice || executionChoice === "Cancel") continue;
+            const execution: AgentExecutionMode = executionChoice === "Herdr pane" ? "pane" : executionChoice === "Headless background" ? "background" : "foreground";
+            let model: string | null = null;
+            if (kind === "pi") {
+              const available = ctx.modelRegistry.getAvailable();
+              const modelOptions = ["Inherit/default", ...available.map((item) => `${item.provider}/${item.id}`)];
+              const currentModel = def.model ?? "Inherit/default";
+              const selectedModel = await ctx.ui.select("Declared model", [currentModel, ...modelOptions.filter((item) => item !== currentModel), "Cancel"]); if (!selectedModel || selectedModel === "Cancel") continue;
+              model = selectedModel === "Inherit/default" ? null : selectedModel;
+            } else model = (await ctx.ui.input("Claude model", def.kind === "claude" ? def.model ?? "blank uses default" : "blank uses default"))?.trim() || null;
+            const currentThinking = def.thinking ?? "medium";
+            const thinking = await ctx.ui.select("Thinking level", [currentThinking, ...THINKING_LEVELS.filter((level) => level !== currentThinking)]) as ThinkingLevel | undefined; if (!thinking) continue;
+            const testPrompt = (await ctx.ui.input("Test prompt", def.testPrompt ?? "A safe, self-contained task that exercises this agent"))?.trim(); if (!testPrompt) continue;
+            if (!(await ctx.ui.confirm("Save and test agent?", "This updates the custom definition and runs its test prompt immediately."))) continue;
+            await active.updateDefinition(def.name, { kind, execution, model, thinking, testPrompt });
+            refreshAgentTool();
+            await verifyAgent(ctx, active, def.name, testPrompt);
+            if (active.settingsForUI().joinMode === "smart" && startRoutingTest(def.name, testPrompt, ctx)) return;
+          }
+          if (action === "Test agent") {
+            if (!def.testPrompt) ctx.ui.notify("This definition has no test_prompt. Edit it first.", "warning");
+            else { await verifyAgent(ctx, active, def.name, def.testPrompt); if (active.settingsForUI().joinMode === "smart" && startRoutingTest(def.name, def.testPrompt, ctx)) return; }
+          }
           if (action === "Configure model") { const available = ctx.modelRegistry.getAvailable(); const options = ["Inherit/default", ...available.map((m) => `${m.provider}/${m.id}`), "Back"]; const chosen = await ctx.ui.select(`Model for ${def.name}`, options); if (!chosen || chosen === "Back") continue; const modelScope = await ctx.ui.select("Persist model", ["session", "project", "global", "Back"]); if (!modelScope || modelScope === "Back") continue; await active.setModel(def.name, chosen === "Inherit/default" ? undefined : chosen, modelScope as "session" | "project" | "global"); ctx.ui.notify(modelScope === "session" ? "Saved for this parent session." : "Saved for future runs.", "info"); }
+          if (action === "Delete definition") {
+            if (await ctx.ui.confirm("Delete custom agent?", `Permanently remove the custom definition for “${def.name}”? Built-in agents cannot be deleted.`)) {
+              await active.deleteDefinition(def.name);
+              refreshAgentTool();
+              ctx.ui.notify(`Deleted custom agent “${def.name}”.`, "info");
+            }
+          }
         }
       }
     } catch (error) { ctx.ui.notify(asError(error), "error"); }

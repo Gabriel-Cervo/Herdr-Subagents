@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { notificationContent, notificationDetails, statusColorRole, statusIcon } from "../src/rendering.ts";
+import { notificationContent, notificationDetails, runFooterStatus, statusColorRole, statusIcon } from "../src/rendering.ts";
 import type { RunResult } from "../src/types.ts";
 
 const run = (overrides: Partial<RunResult> = {}): RunResult => ({
@@ -27,6 +27,11 @@ describe("subagent rendering view models", () => {
   ] as const)("maps %s to its semantic role and icon", (status, role, icon) => {
     expect(statusColorRole(status)).toBe(role);
     expect(statusIcon(status)).toBe(icon);
+  });
+
+  test("summarizes only live runs for the footer", () => {
+    expect(runFooterStatus([run()])).toBeUndefined();
+    expect(runFooterStatus([run({ status: "running" }), run({ id: "run-2", status: "queued" }), run({ id: "run-3", status: "blocked" })])).toBe("Agents: 1 running · 1 queued · 1 blocked · /agents manage");
   });
 
   test("shapes an individual notification without presentation text", () => {

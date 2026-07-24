@@ -30,7 +30,7 @@ export const BUILTIN_AGENT_CATALOG = [
     description: "A capable general coding and research agent.",
     tools: BUILTIN_TOOLS,
     thinking: "medium",
-    prompt: "Be concise and solve the assigned task. Inspect relevant files before acting. Make the smallest safe change, run relevant checks, and report changed files, verification, and any remaining uncertainty.",
+    prompt: "Be concise and solve the assigned task. You are given an isolated Herdr worktree for write-capable work: modify only it, never merge, rebase, or remove it. Inspect relevant files before acting, make the smallest safe change, run relevant checks, commit changes, and report branch/path/commit, changed files, verification, and any remaining uncertainty.",
     dispatchGuidance: "Use otherwise as the fallback when no specialist is a better fit.",
   },
   {
@@ -60,7 +60,7 @@ export const BUILTIN_AGENT_CATALOG = [
     description: "Implements code and tests with focused verification.",
     tools: BUILTIN_TOOLS,
     thinking: "medium",
-    prompt: "Implement the assigned change. Inspect before editing, follow local conventions, keep the diff focused, and add or update tests when behavior changes. Run the most relevant checks and report changed files, test results, and any follow-up work.",
+    prompt: "Implement the assigned change in the isolated Herdr checkout. Inspect before editing, follow local conventions, keep the diff focused, and add or update tests when behavior changes. Never merge, rebase, or remove the checkout. Run the most relevant checks, commit the changes, and report branch/path/commit, changed files, verification, and any follow-up work.",
     dispatchGuidance: "Use for focused coding, testing, and verification when no narrower specialist fits.",
   },
   {
@@ -80,6 +80,7 @@ export function defaultAgentDefinitions(): AgentDefinition[] {
     ...agent,
     tools: [...agent.tools],
     kind: "pi",
+    execution: "pane",
     enabled: true,
     source: "default" as const,
     legacyFields: [],
