@@ -59,6 +59,14 @@ export function parseHerdrJson<T = any>(text: string): T {
 }
 
 export interface HerdrPane { paneId: string }
+export interface PaneSplitPlacement { direction: "right" | "down"; targetPaneId?: string }
+export interface HerdrWorktree {
+  paneId: string;
+  path: string;
+  branch: string;
+  workspaceId?: string;
+  openWorkspaceId?: string;
+}
 export interface HerdrAgentInfo { status: "idle" | "working" | "blocked" | "done" | "unknown"; message?: string; raw: any }
 
 function value(root: any, ...keys: string[]): any {
@@ -80,16 +88,43 @@ export function herdrAgentPaneId(payload: any): string | undefined {
   return typeof pane === "string" && pane ? pane : undefined;
 }
 
+/** Parse the identity-bearing response from Herdr 0.7.5 worktree create/open. */
+export function herdrWorktree(payload: any): HerdrWorktree {
+  const result = payload?.result ?? payload;
+  const rootPane = result?.root_pane ?? result?.rootPane;
+  const workspace = result?.workspace;
+  const worktree = result?.worktree;
+  const paneId = rootPane?.pane_id ?? rootPane?.paneId;
+  const workspaceId = workspace?.workspace_id ?? workspace?.workspaceId;
+  const paneWorkspaceId = rootPane?.workspace_id ?? rootPane?.workspaceId;
+  const checkoutPath = workspace?.worktree?.checkout_path ?? workspace?.worktree?.checkoutPath;
+  const worktreePath = worktree?.path ?? checkoutPath;
+  const branch = worktree?.branch;
+  if (typeof paneId !== "string" || !paneId || typeof branch !== "string" || !branch || typeof worktreePath !== "string" || !worktreePath) {
+    throw new Error("Herdr worktree response did not identify its root pane, branch, and checkout path.");
+  }
+  if (checkoutPath !== undefined && (typeof checkoutPath !== "string" || checkoutPath !== worktreePath)) {
+    throw new Error("Herdr worktree response returned inconsistent checkout paths.");
+  }
+  if (workspaceId !== undefined && (typeof workspaceId !== "string" || !workspaceId)) throw new Error("Herdr worktree response returned an invalid workspace ID.");
+  const openWorkspaceId = worktree?.open_workspace_id;
+  if (openWorkspaceId !== undefined && (typeof openWorkspaceId !== "string" || !openWorkspaceId)) throw new Error("Herdr worktree response returned an invalid open workspace ID.");
+  const identities = [workspaceId, paneWorkspaceId, openWorkspaceId].filter((id): id is string => typeof id === "string" && !!id);
+  if (new Set(identities).size > 1) throw new Error("Herdr worktree response returned inconsistent workspace identities.");
+  return { paneId, path: worktreePath, branch, workspaceId: workspaceId ?? paneWorkspaceId, openWorkspaceId };
+}
+export const parseHerdrWorktree = herdrWorktree;
+
 export class HerdrCommandAdapter {
   lastDiagnostics = "";
   constructor(private readonly exec: HerdrExec, private readonly env: NodeJS.ProcessEnv = process.env) {}
 
   assertAvailable(): string {
-    if (this.env.HERDR_ENV !== "1") throw new Error("Herdr Subagents requires a Herdr-managed pane (HERDR_ENV=1).");
+    if (this.env.HERDR_ENV !== "1") throw new Error("Pi-Herdr-Subagents requires a Herdr-managed pane (HERDR_ENV=1).");
     const workspace = this.env.HERDR_WORKSPACE_ID;
-    if (!workspace) throw new Error("Herdr Subagents requires HERDR_WORKSPACE_ID in the Herdr-managed pane.");
+    if (!workspace) throw new Error("Pi-Herdr-Subagents requires HERDR_WORKSPACE_ID in the Herdr-managed pane.");
     const callerPane = this.env.HERDR_PANE_ID;
-    if (!callerPane) throw new Error("Herdr Subagents requires HERDR_PANE_ID in the Herdr-managed pane.");
+    if (!callerPane) throw new Error("Pi-Herdr-Subagents requires HERDR_PANE_ID in the Herdr-managed pane.");
     return callerPane;
   }
 
@@ -114,11 +149,29 @@ export class HerdrCommandAdapter {
     return parseHerdrJson(result.stdout);
   }
 
-  async splitPane(cwd: string): Promise<HerdrPane> {
+  async createWorktree(cwd: string, branch: string, base: string, label: string): Promise<HerdrWorktree> {
     const callerPaneId = this.assertAvailable();
+    const payload = await this.command(["worktree", "create", "--cwd", cwd, "--branch", branch, "--base", base, "--label", label, "--no-focus", "--json"]);
+    const worktree = herdrWorktree(payload);
+    if (worktree.paneId === callerPaneId) throw new Error("Herdr worktree create returned the caller pane; refusing to claim it.");
+    return worktree;
+  }
+
+  async openWorktree(worktreePath: string, label: string): Promise<HerdrWorktree> {
+    const callerPaneId = this.assertAvailable();
+    const payload = await this.command(["worktree", "open", "--path", worktreePath, "--label", label, "--no-focus", "--json"]);
+    const worktree = herdrWorktree(payload);
+    if (worktree.paneId === callerPaneId) throw new Error("Herdr worktree open returned the caller pane; refusing to claim it.");
+    return worktree;
+  }
+
+  async splitPane(cwd: string, placement: PaneSplitPlacement = { direction: "right" }): Promise<HerdrPane> {
+    const callerPaneId = this.assertAvailable();
+    if (placement.targetPaneId === callerPaneId) throw new Error("Refusing to target the caller pane through an explicit child-pane placement.");
     try {
       // This mutates layout before returning the new ID; let it finish so a caller can safely close the exact pane.
-      const payload = await this.command(["pane", "split", "--current", "--direction", "right", "--cwd", cwd, "--no-focus"]);
+      const target = placement.targetPaneId ? ["--pane", placement.targetPaneId] : ["--current"];
+      const payload = await this.command(["pane", "split", ...target, "--direction", placement.direction, "--cwd", cwd, "--no-focus"]);
       const pane = value(payload, "result", "pane");
       const paneId = typeof pane === "string" ? pane : pane?.pane_id;
       if (!paneId) throw new Error("Herdr pane split returned no pane ID.");
@@ -176,11 +229,18 @@ export class HerdrCommandAdapter {
     // `agent read` is intentionally a raw terminal snapshot in Herdr 0.7.5,
     // unlike the JSON control commands.
     const result = await this.execute(["agent", "read", target, "--source", "recent-unwrapped", "--lines", String(lines)]);
-    return truncate(result.stdout, 50 * 1024);
+    // Marker extraction needs the newest tail of verbose snapshots. Callers cap
+    // progress, diagnostics, and extracted results before exposing them.
+    return result.stdout;
   }
 
   async sendKeys(target: string, ...keys: string[]): Promise<void> { await this.command(["agent", "send-keys", target, ...keys]); }
   async focus(target: string): Promise<void> { await this.command(["agent", "focus", target]); }
+  async swapPanes(sourcePaneId: string, targetPaneId: string): Promise<void> {
+    const callerPaneId = this.assertAvailable();
+    if (sourcePaneId === callerPaneId || targetPaneId === callerPaneId) throw new Error("Refusing to swap the caller pane while arranging subagents.");
+    await this.command(["pane", "swap", "--source-pane", sourcePaneId, "--target-pane", targetPaneId]);
+  }
   async closePane(paneId: string): Promise<boolean> {
     if (paneId === this.env.HERDR_PANE_ID) {
       this.lastDiagnostics = truncate(`${this.lastDiagnostics}\nRefusing to close caller pane ${paneId}.`, 12000);

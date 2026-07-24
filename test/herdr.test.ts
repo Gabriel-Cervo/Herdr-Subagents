@@ -16,6 +16,20 @@ test("constructs an unfocused sibling pane and agent argv", async () => {
   expect(calls[1]).toEqual(["agent", "start", "subagent_123", "--kind", "pi", "--pane", "w9:p3", "--", "--model", "a/b"]);
 });
 
+test("can stack a new pane below an explicitly owned sibling", async () => {
+  const calls: string[][] = [];
+  const adapter = new HerdrCommandAdapter(async (_command, args) => {
+    calls.push(args);
+    return { stdout: JSON.stringify({ result: { pane: { pane_id: "w9:p4" } } }), stderr: "", code: 0, killed: false };
+  }, env);
+  await expect(adapter.splitPane("/repo", { direction: "down", targetPaneId: "w9:p3" })).resolves.toEqual({ paneId: "w9:p4" });
+  expect(calls[0]).toEqual(["pane", "split", "--pane", "w9:p3", "--direction", "down", "--cwd", "/repo", "--no-focus"]);
+  await adapter.swapPanes("w9:p4", "w9:p3");
+  expect(calls[1]).toEqual(["pane", "swap", "--source-pane", "w9:p4", "--target-pane", "w9:p3"]);
+  await expect(adapter.splitPane("/repo", { direction: "down", targetPaneId: "w9:p1" })).rejects.toThrow(/caller pane/);
+  await expect(adapter.swapPanes("w9:p4", "w9:p1")).rejects.toThrow(/caller pane/);
+});
+
 test("requires the caller pane ID and never claims it as owned", async () => {
   const calls: string[][] = [];
   const exec = async (_command: string, args: string[]) => {

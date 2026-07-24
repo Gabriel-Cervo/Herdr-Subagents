@@ -1,18 +1,25 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { defaultAgentDefinitions } from "./builtins.ts";
 import { HERDR_KINDS, type HerdrKind } from "./herdr.ts";
-import type { AgentDefinition, AgentSource, BuiltinTool, ThinkingLevel } from "./types.ts";
+import type { AgentDefinition, AgentExecutionMode, AgentSource, BuiltinTool, ThinkingLevel } from "./types.ts";
 import { BUILTIN_TOOLS, THINKING_LEVELS } from "./types.ts";
+
+const EXECUTION_MODES = ["pane", "background", "foreground"] as const;
 
 const LEGACY = new Set(["agent", "scope", "color", "temperature", "permissions"]);
 const key = (name: string) => name.toLocaleLowerCase();
 function nearestAgents(cwd: string): string | undefined {
   let current = path.resolve(cwd);
   while (true) {
-    const candidate = path.join(current, ".pi", "agents");
-    try { if (statSync(candidate).isDirectory()) return candidate; } catch { /* the directory may disappear during discovery */ }
+    const configDir = path.join(current, ".pi");
+    const candidate = path.join(configDir, "agents");
+    try {
+      const configStat = lstatSync(configDir);
+      const agentsStat = lstatSync(candidate);
+      if (!configStat.isSymbolicLink() && agentsStat.isDirectory() && !agentsStat.isSymbolicLink()) return candidate;
+    } catch { /* the directory may disappear during discovery */ }
     const parent = path.dirname(current);
     if (parent === current) return undefined;
     current = parent;
@@ -31,6 +38,7 @@ function list(dir: string, source: AgentSource, project: boolean, warnings: stri
       const { frontmatter, body } = parseFrontmatter<Record<string, unknown>>(readFileSync(filePath, "utf8"));
       const name = typeof frontmatter.name === "string" && frontmatter.name.trim() ? frontmatter.name.trim() : entry.name.slice(0, -3);
       const description = typeof frontmatter.description === "string" ? frontmatter.description.trim() : "";
+      const category = typeof frontmatter.category === "string" && frontmatter.category.trim() ? frontmatter.category.trim() : undefined;
       if (!description) { warnOnce(warnings, warned, `Ignoring ${filePath}: frontmatter.description must be a non-empty string.`); continue; }
       const rawTools = Array.isArray(frontmatter.tools) ? frontmatter.tools : typeof frontmatter.tools === "string" ? frontmatter.tools.split(/[ ,]+/) : [...BUILTIN_TOOLS];
       const tools = rawTools.filter((tool): tool is BuiltinTool => typeof tool === "string" && (BUILTIN_TOOLS as readonly string[]).includes(tool));
@@ -40,6 +48,9 @@ function list(dir: string, source: AgentSource, project: boolean, warnings: stri
       if (thinking !== undefined && !(THINKING_LEVELS as readonly string[]).includes(thinking)) { warnOnce(warnings, warned, `Ignoring ${filePath}: thinking must be one of ${THINKING_LEVELS.join(", ")}.`); continue; }
       const kind = frontmatter.kind === undefined ? "pi" : String(frontmatter.kind).trim().toLowerCase();
       if (!(HERDR_KINDS as readonly string[]).includes(kind)) { warnOnce(warnings, warned, `Ignoring ${filePath}: kind must be one of ${HERDR_KINDS.join(", ")}.`); continue; }
+      const execution = frontmatter.execution === undefined ? "pane" : String(frontmatter.execution).trim().toLowerCase();
+      if (!(EXECUTION_MODES as readonly string[]).includes(execution)) { warnOnce(warnings, warned, `Ignoring ${filePath}: execution must be one of ${EXECUTION_MODES.join(", ")}.`); continue; }
+      if (execution !== "pane" && kind !== "pi" && kind !== "claude") { warnOnce(warnings, warned, `Ignoring ${filePath}: headless execution supports only Pi and Claude harnesses.`); continue; }
       let args: string[] | undefined;
       if (frontmatter.args !== undefined) {
         if (!Array.isArray(frontmatter.args) || !frontmatter.args.every((arg) => typeof arg === "string")) { warnOnce(warnings, warned, `Ignoring ${filePath}: args must be a string array.`); continue; }
@@ -51,7 +62,11 @@ function list(dir: string, source: AgentSource, project: boolean, warnings: stri
       if (frontmatter.model !== undefined && !model) { warnOnce(warnings, warned, `Ignoring ${filePath}: model must be a non-empty string.`); continue; }
       const legacyFields = Object.keys(frontmatter).filter((field) => LEGACY.has(field));
       for (const field of legacyFields) warnOnce(warnings, warned, `Unsupported legacy agent field '${field}' in ${filePath}`);
-      result.push({ name, displayName: typeof frontmatter.display_name === "string" && frontmatter.display_name.trim() ? frontmatter.display_name.trim() : name, description, tools, model, thinking: thinking as ThinkingLevel | undefined, kind: kind as HerdrKind, args, enabled, prompt: body.trim(), source, project, filePath, legacyFields });
+      const useCases = frontmatter.use_cases === undefined ? undefined : Array.isArray(frontmatter.use_cases) && frontmatter.use_cases.every((item) => typeof item === "string") ? frontmatter.use_cases.map((item) => item.trim()).filter(Boolean) : undefined;
+      const dispatchGuidance = typeof frontmatter.dispatch_guidance === "string" ? frontmatter.dispatch_guidance.trim() : undefined;
+      const testPrompt = typeof frontmatter.test_prompt === "string" ? frontmatter.test_prompt.trim() : undefined;
+      if (frontmatter.use_cases !== undefined && !useCases) { warnOnce(warnings, warned, `Ignoring ${filePath}: use_cases must be a string array.`); continue; }
+      result.push({ name, displayName: typeof frontmatter.display_name === "string" && frontmatter.display_name.trim() ? frontmatter.display_name.trim() : name, description, category, tools, model, thinking: thinking as ThinkingLevel | undefined, kind: kind as HerdrKind, execution: execution as AgentExecutionMode, args, enabled, prompt: body.trim(), useCases, dispatchGuidance, testPrompt, source, project, filePath, legacyFields });
     } catch (error) { warnOnce(warnings, warned, `Ignoring malformed agent definition ${filePath}: ${error instanceof Error ? error.message : String(error)}`); }
   }
   return result;

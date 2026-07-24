@@ -1,18 +1,35 @@
 import { test, expect } from "vitest";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { discoverAgents } from "../src/discovery.ts";
 
+test("does not discover project definitions through a symlinked .pi directory", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pi-herdr-subagents-"));
+  const outside = await mkdtemp(path.join(os.tmpdir(), "pi-herdr-subagents-outside-"));
+  await mkdir(path.join(outside, "agents"));
+  await writeFile(path.join(outside, "agents", "escaped.md"), `---\ndescription: Escaped\n---\nDo not load`);
+  await symlink(outside, path.join(root, ".pi"));
+  expect(discoverAgents(root, true, new Set()).agents.some((agent) => agent.name === "escaped")).toBe(false);
+});
+
 test("definitions parse Herdr kind and string args", async () => {
-  const root = await mkdtemp(path.join(os.tmpdir(), "herdr-subagents-")); await mkdir(path.join(root, ".pi", "agents"), { recursive: true });
-  await writeFile(path.join(root, ".pi", "agents", "reviewer.md"), `---\ndescription: Review\nkind: claude\nargs:\n  - --dangerously-skip-permissions\n  - --verbose\n---\nReview files`);
+  const root = await mkdtemp(path.join(os.tmpdir(), "pi-herdr-subagents-")); await mkdir(path.join(root, ".pi", "agents"), { recursive: true });
+  await writeFile(path.join(root, ".pi", "agents", "reviewer.md"), `---\ndescription: Review\nkind: claude\nexecution: background\nargs:\n  - --dangerously-skip-permissions\n  - --verbose\n---\nReview files`);
   const reviewer = discoverAgents(root, true, new Set()).agents.find((item) => item.name === "reviewer");
-  expect(reviewer).toMatchObject({ kind: "claude", args: ["--dangerously-skip-permissions", "--verbose"] });
+  expect(reviewer).toMatchObject({ kind: "claude", execution: "background", args: ["--dangerously-skip-permissions", "--verbose"] });
+});
+
+test("rejects headless execution for unsupported harnesses", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pi-herdr-subagents-")); await mkdir(path.join(root, ".pi", "agents"), { recursive: true });
+  await writeFile(path.join(root, ".pi", "agents", "codex.md"), `---\ndescription: unsupported\nkind: codex\nexecution: background\n---\nwork`);
+  const found = discoverAgents(root, true, new Set());
+  expect(found.agents.some((agent) => agent.name === "codex")).toBe(false);
+  expect(found.warnings.some((warning) => warning.includes("headless execution supports only Pi and Claude"))).toBe(true);
 });
 
 test("project definitions override defaults and parse supported frontmatter", async () => {
-  const root = await mkdtemp(path.join(os.tmpdir(), "herdr-subagents-"));
+  const root = await mkdtemp(path.join(os.tmpdir(), "pi-herdr-subagents-"));
   await mkdir(path.join(root, ".pi", "agents"), { recursive: true });
   await writeFile(path.join(root, ".pi", "agents", "implementer.md"), `---\ndescription: Local implementer\ndisplay_name: Local\ntools: read, bash\nenabled: false\n---\nLocal prompt`);
   const found = discoverAgents(root, true, new Set());
@@ -21,14 +38,14 @@ test("project definitions override defaults and parse supported frontmatter", as
 });
 
 test("legacy fields warn once", async () => {
-  const root = await mkdtemp(path.join(os.tmpdir(), "herdr-subagents-")); await mkdir(path.join(root, ".pi", "agents"), { recursive: true });
+  const root = await mkdtemp(path.join(os.tmpdir(), "pi-herdr-subagents-")); await mkdir(path.join(root, ".pi", "agents"), { recursive: true });
   await writeFile(path.join(root, ".pi", "agents", "legacy.md"), `---\ndescription: old\ncolor: red\n---\nold`);
   const seen = new Set<string>(); const first = discoverAgents(root, true, seen); const second = discoverAgents(root, true, seen);
   expect(first.warnings.some((warning) => warning.includes("color"))).toBe(true); expect(second.warnings).toEqual([]);
 });
 
 test("warns about unsupported tools without silently claiming they are enabled", async () => {
-  const root = await mkdtemp(path.join(os.tmpdir(), "herdr-subagents-")); await mkdir(path.join(root, ".pi", "agents"), { recursive: true });
+  const root = await mkdtemp(path.join(os.tmpdir(), "pi-herdr-subagents-")); await mkdir(path.join(root, ".pi", "agents"), { recursive: true });
   await writeFile(path.join(root, ".pi", "agents", "custom.md"), `---\ndescription: custom\ntools: read, teleport\n---\ncustom`);
   const found = discoverAgents(root, true, new Set());
   const custom = found.agents.find((item) => item.name === "custom");
@@ -36,8 +53,15 @@ test("warns about unsupported tools without silently claiming they are enabled",
   expect(found.warnings.some((warning) => warning.includes("teleport"))).toBe(true);
 });
 
+test("persists generated metadata fields when discovering a Pi definition", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pi-herdr-subagents-"));
+  await mkdir(path.join(root, ".pi", "agents"), { recursive: true });
+  await writeFile(path.join(root, ".pi", "agents", "docs.md"), `---\nname: docs\ndescription: Documentation\ndisplay_name: Docs\ncategory: quality\ntools: read, grep\nthinking: low\nuse_cases: ["API docs"]\ndispatch_guidance: Use for API docs\ntest_prompt: Read the README\n---\nDetailed prompt`);
+  expect(discoverAgents(root, true, new Set()).agents.find((item) => item.name === "docs")).toMatchObject({ category: "quality", useCases: ["API docs"], dispatchGuidance: "Use for API docs", testPrompt: "Read the README" });
+});
+
 test("lookups are case-insensitive and collisions warn deterministically", async () => {
-  const root = await mkdtemp(path.join(os.tmpdir(), "herdr-subagents-")); await mkdir(path.join(root, ".pi", "agents"), { recursive: true });
+  const root = await mkdtemp(path.join(os.tmpdir(), "pi-herdr-subagents-")); await mkdir(path.join(root, ".pi", "agents"), { recursive: true });
   await writeFile(path.join(root, ".pi", "agents", "a.md"), `---\nname: REVIEWER\ndescription: first\n---\nfirst`);
   await writeFile(path.join(root, ".pi", "agents", "b.md"), `---\nname: reviewer\ndescription: second\n---\nsecond`);
   const found = discoverAgents(root, true, new Set());

@@ -2,6 +2,7 @@ import type { Component } from "@earendil-works/pi-tui";
 import { Box, Container, Text, truncateToWidth } from "@earendil-works/pi-tui";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import type { RunResult } from "./types.ts";
+import { worktreeHandoff, type WorktreeMetadata } from "./worktree.ts";
 import { truncate } from "./util.ts";
 
 export type StatusColorRole = "accent" | "warning" | "success" | "error";
@@ -16,6 +17,15 @@ export function statusColorRole(status: RunResult["status"]): StatusColorRole {
     case "failed":
     case "aborted": return "error";
   }
+}
+
+export function runFooterStatus(runs: RunResult[]): string | undefined {
+  const live = runs.filter((run) => run.status === "queued" || run.status === "running" || run.status === "blocked");
+  if (!live.length) return undefined;
+  const queued = live.filter((run) => run.status === "queued").length;
+  const running = live.filter((run) => run.status === "running").length;
+  const blocked = live.filter((run) => run.status === "blocked").length;
+  return [`Agents: ${running} running`, queued ? `${queued} queued` : "", blocked ? `${blocked} blocked` : "", "/agents manage"].filter(Boolean).join(" · ");
 }
 
 export function statusIcon(status: RunResult["status"]): string {
@@ -39,6 +49,7 @@ export interface NotificationRun {
   prompts: number;
   result?: string;
   error?: string;
+  worktree?: WorktreeMetadata;
 }
 
 export interface SubagentNotificationDetails {
@@ -60,6 +71,7 @@ export function notificationRun(result: RunResult): NotificationRun {
     prompts: result.prompts,
     result: output || undefined,
     error: result.error,
+    worktree: result.worktree,
   };
 }
 
@@ -70,10 +82,14 @@ export function notificationDetails(kind: SubagentNotificationDetails["kind"], r
 
 /** Plain text sent to the model. Presentation belongs in SubagentNotificationComponent. */
 function notificationOutcome(run: NotificationRun, maxBytes: number): string {
-  const parts: string[] = [];
-  if (run.error) parts.push(`Error: ${run.error}`);
-  if (run.result) parts.push(`${run.error ? "Partial output" : "Result"}: ${run.result}`);
-  return truncate(parts.join("\n") || "(no output)", maxBytes);
+  const body: string[] = [];
+  if (run.error) body.push(`Error: ${run.error}`);
+  if (run.result) body.push(`${run.error ? "Partial output" : "Result"}: ${run.result}`);
+  const text = body.join("\n") || "(no output)";
+  const handoff = run.worktree && !text.includes("Orchestrator worktree handoff:") ? worktreeHandoff(run.worktree) : "";
+  if (!handoff) return truncate(text, maxBytes);
+  const room = Math.max(0, maxBytes - Buffer.byteLength(handoff, "utf8") - 1);
+  return `${truncate(text, room)}\n${handoff}`;
 }
 
 export function notificationContent(details: SubagentNotificationDetails): string {

@@ -1,5 +1,6 @@
 import type { Model } from "@earendil-works/pi-ai";
 import type { HerdrKind } from "./herdr.ts";
+import type { WorktreeMetadata } from "./worktree.ts";
 
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
@@ -8,6 +9,9 @@ export const BUILTIN_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "
 export type BuiltinTool = (typeof BUILTIN_TOOLS)[number];
 export type AgentSource = "default" | "global" | "project";
 export type JoinMode = "async" | "smart";
+/** Where an agent executes. Pane keeps the interactive Herdr backend; the
+ * headless modes run a non-interactive child process without creating a pane. */
+export type AgentExecutionMode = "pane" | "background" | "foreground";
 
 export interface AgentDefinition {
   name: string;
@@ -18,9 +22,13 @@ export interface AgentDefinition {
   model?: string;
   thinking?: ThinkingLevel;
   kind: HerdrKind;
+  execution?: AgentExecutionMode;
   args?: string[];
   enabled: boolean;
   prompt: string;
+  useCases?: string[];
+  dispatchGuidance?: string;
+  testPrompt?: string;
   source: AgentSource;
   filePath?: string;
   project?: boolean;
@@ -79,6 +87,9 @@ export interface RunResult {
   createdAt: number;
   completedAt?: number;
   groupId?: string;
+  worktree?: WorktreeMetadata;
+  kind?: HerdrKind;
+  execution?: AgentExecutionMode;
 }
 
 export interface ModelChoice {
